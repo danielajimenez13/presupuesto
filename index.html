@@ -75,6 +75,16 @@ ul.tight{margin:6px 0 4px;padding-left:20px} ul.tight li{margin:5px 0}
 .modal-card .frow label{width:150px;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .modal-card .frow .seg{flex:1}
 .modal-card.wide{max-width:560px}
+.rm-panel{margin-top:18px}
+.rm-btn{margin-top:6px;padding:3px 10px;font-size:12px}
+.ded{margin:14px 0 6px;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--glass-2)}
+.ded-line{display:flex;gap:8px;margin:7px 0}
+.ded-line .dedName{flex:1.3} .ded-line .dedAmt{flex:1}
+.ded-add{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.ded-net{font-size:13px;color:var(--mut);margin:10px 0 0}
+.salary-box{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.salary-box div{display:flex;flex-direction:column;padding:9px 14px;border-radius:12px;background:var(--glass-2);border:1px solid var(--line);font-size:14px}
+.salary-box div.net{border-color:rgba(52,211,153,.35)}
 .bank-tips{display:flex;flex-direction:column;gap:8px;margin:14px 0 16px}
 .bank-tips div{display:grid;grid-template-columns:96px 1fr;gap:10px;padding:10px 13px;border-radius:12px;background:var(--glass-2);border:1px solid var(--line);font-size:13.5px}
 .bank-tips span{color:var(--mut)}
@@ -308,6 +318,7 @@ function freshDB() {
       name: '', currency: 'CRC', income: null, incomeKnown: false, incomeCurrency: 'CRC',
       payFreq: 'mensual', savingsMode: 'pct', savingsValue: 20,
       shareExpenses: false, sharePct: 50, shareWith: '',
+      deductions: [],   // deducciones fijas del salario bruto [{id, name, amount}]
       otherCurrencyIncome: false, fxRate: 502,
       onboarded: false
     },
@@ -459,12 +470,25 @@ function toBase(db, t) {
 // Ingreso declarado en el perfil, convertido a la moneda base. La persona puede
 // ganar en otra moneda (ej. dólares) aunque piense en colones: guardamos el monto
 // y su moneda, y acá lo convertimos con el tipo de cambio vigente (se recalcula solo).
-function incomeBase(db) {
+// Deducciones fijas del salario (CCSS, renta, asociación…): profile.deductions =
+// [{id, name, amount}] en la MISMA moneda que el ingreso. Se aplican todos los meses.
+function deductionsTotal(db) {
+  var p = (db && db.profile) || {};
+  return (p.deductions || []).reduce(function (s, d) { return s + Math.abs(+d.amount || 0); }, 0);
+}
+function incomeGrossBase(db) {
   var p = (db && db.profile) || {};
   if (!p.incomeKnown || !p.income) return 0;
-  var cur = p.incomeCurrency || p.currency || 'CRC';
-  return toBase(db, { currency: cur, amount: +p.income });
+  return toBase(db, { currency: p.incomeCurrency || p.currency || 'CRC', amount: +p.income });
 }
+function deductionsBase(db) {
+  var p = (db && db.profile) || {};
+  if (!p.incomeKnown || !p.income) return 0;
+  return toBase(db, { currency: p.incomeCurrency || p.currency || 'CRC', amount: deductionsTotal(db) });
+}
+// Ingreso NETO (bruto − deducciones), en moneda base. Es la base de los cálculos
+// (meta de ahorro en %, "gastaste X% de tu ingreso", recomendaciones).
+function incomeBase(db) { return Math.max(0, incomeGrossBase(db) - deductionsBase(db)); }
 
 /* ---------------------------------------------------------- id + occ index -*/
 // baseId: documento+fecha+monto cuando hay documento único; si no, fecha+monto+desc+tipo.
@@ -492,6 +516,16 @@ function normalizeLedger(db) {
 }
 
 /* --------------------------------------------------- commit (reconcile) ----*/
+// De qué archivo(s) vino cada fila (para poder "Quitar archivo" en Cuadre). Una fila que
+// aparece en dos estados de cuenta que se traslapan lleva los dos nombres. Las filas
+// importadas antes de existir este dato llevan LEGACY: nunca se quitan "por archivo"
+// (no sabemos de cuál vinieron), sólo con "Quitar un mes".
+var LEGACY_FILE = '(importación anterior)';
+function noteFile(row, name) {
+  if (!name) return;
+  if (!Array.isArray(row.files)) row.files = row.userEntry ? [] : [LEGACY_FILE];
+  if (row.files.indexOf(name) < 0) row.files.push(name);
+}
 // scan = [{name, rows, currency, kind, bank, diag}]. Merge into db.ledger:
 // new rows added; matching rows corrected in place (currency/amount/system class).
 // Never duplicates; never silently drops. Returns {added, fixed, audits}.
@@ -509,6 +543,7 @@ function commitScan(db, scan) {
       if (ex) {
         var ch = false; matched++;
         if (ex.occ == null) ex.occ = t.occ;
+        noteFile(ex, fs.name);
         if (ex.currency !== currency || ex.amount !== amt) { ex.currency = currency; ex.amount = amt; ch = true; }
         if (!ex.manual && (ex.desc !== t.desc || ex.raw !== (t.raw || ''))) { ex.desc = t.desc; ex.raw = t.raw || ''; ch = true; }
         if (t.system && (!ex.system || ex.tipo !== t.tipo)) {
@@ -530,7 +565,7 @@ function commitScan(db, scan) {
         id: id, fecha: t.fecha, desc: t.desc, raw: t.raw || '', amount: amt, currency: currency,
         metodo: t.metodo || '', source: t.source || '', bank: fs.bank || t.bank || '', pais: t.pais || '',
         doc: t.doc || '', tipo: t.tipo, cat: cat, shared: shared, reviewed: reviewed,
-        system: !!t.system, manual: false, occ: t.occ
+        system: !!t.system, manual: false, occ: t.occ, files: fs.name ? [fs.name] : []
       };
       // Fila sin fecha (ej. reversión de BAC): se guarda y se marca para que la persona
       // le asigne una. Nunca se descarta en silencio.
@@ -658,6 +693,30 @@ function setExcluded(db, id, on) {
 }
 function ignoreDuplicate(db, key) { if (!db.dupIgnore) db.dupIgnore = {}; db.dupIgnore[key] = true; }
 
+/* ------------------------------------------------ quitar archivo / quitar mes */
+// Filas que vinieron de un archivo (por nombre).
+function rowsFromFile(db, name) { return db.ledger.filter(function (t) { return Array.isArray(t.files) && t.files.indexOf(name) > -1; }); }
+// Quita lo importado desde un archivo. Una fila que también vino de OTRO archivo se queda
+// (sólo se le borra este nombre). Los movimientos manuales nunca se tocan. También se
+// borra su línea de Cuadre. Devuelve {removed, kept}.
+function removeFile(db, name) {
+  var removed = 0, kept = 0;
+  db.ledger = db.ledger.filter(function (t) {
+    if (!Array.isArray(t.files) || t.files.indexOf(name) < 0) return true;
+    t.files = t.files.filter(function (f) { return f !== name; });
+    if (t.files.length) { kept++; return true; }
+    removed++; return false;
+  });
+  db.audit = (db.audit || []).filter(function (a) { return a.name !== name; });
+  return { removed: removed, kept: kept };
+}
+// Quita los movimientos de un mes ('aaaa-mm'). Los manuales sólo si includeManual.
+function removeMonth(db, mk, includeManual) {
+  var n = db.ledger.length;
+  db.ledger = db.ledger.filter(function (t) { return String(t.fecha).slice(0, 7) !== mk || (t.userEntry && !includeManual); });
+  return { removed: n - db.ledger.length };
+}
+
 /* ------------------------------------------------------- deshacer importación */
 // Antes de importar se toma una foto en memoria; después se guarda en el archivo
 // SOLO la diferencia (ids agregados + versión previa de filas corregidas + auditoría
@@ -666,15 +725,19 @@ function importCheckpoint(db) {
   return { rows: JSON.stringify(db.ledger), audit: JSON.stringify(db.audit || []), cats: JSON.stringify(db.categories),
            rules: JSON.stringify(db.rules || {}) };
 }
-function recordImport(db, cp, names) {
-  var before = JSON.parse(cp.rows), byId = {};
+// kind: 'import' (subir archivos) | 'remove' (quitar archivo/mes): el mismo "Deshacer" sirve
+// para ambos; para 'remove' se guardan las filas borradas para poder reponerlas.
+function recordImport(db, cp, names, kind) {
+  var before = JSON.parse(cp.rows), byId = {}, now = {};
   before.forEach(function (r) { byId[r.id] = r; });
-  var added = [], changed = [];
+  var added = [], changed = [], removed = [];
   db.ledger.forEach(function (t) {
+    now[t.id] = 1;
     var b = byId[t.id];
     if (!b) added.push(t.id); else if (JSON.stringify(b) !== JSON.stringify(t)) changed.push(b);
   });
-  db.lastImport = { at: Date.now(), names: names || [], added: added, changed: changed,
+  before.forEach(function (r) { if (!now[r.id]) removed.push(r); });
+  db.lastImport = { at: Date.now(), kind: kind || 'import', names: names || [], added: added, changed: changed, removed: removed,
                     audit: JSON.parse(cp.audit), cats: JSON.parse(cp.cats), rules: cp.rules ? JSON.parse(cp.rules) : null };
   return db.lastImport;
 }
@@ -683,11 +746,12 @@ function undoLastImport(db) {
   var addedSet = {}, prev = {};
   li.added.forEach(function (id) { addedSet[id] = 1; });
   li.changed.forEach(function (r) { prev[r.id] = r; });
-  db.ledger = db.ledger.filter(function (t) { return !addedSet[t.id]; }).map(function (t) { return prev[t.id] || t; });
+  db.ledger = db.ledger.filter(function (t) { return !addedSet[t.id]; }).map(function (t) { return prev[t.id] || t; })
+    .concat(li.removed || []);   // filas que se habían quitado vuelven
   db.audit = li.audit; db.categories = li.cats;
   if (li.rules) db.rules = li.rules;   // lo aprendido del historial también se deshace
   delete db.lastImport;
-  return { removed: li.added.length, restored: li.changed.length };
+  return { removed: li.added.length, restored: li.changed.length + (li.removed || []).length, kind: li.kind || 'import' };
 }
 
 /* ------------------------------------------------------------- audit -------*/
@@ -749,11 +813,13 @@ var engine = {
   cleanMerchant: cleanMerchant, PROC: PROC, ALIASES: ALIASES, KW: KW,
   suggestCat: suggestCat, learn: learn,
   detectCurrency: detectCurrency, fxRate: fxRate, toBase: toBase, incomeBase: incomeBase,
+  incomeGrossBase: incomeGrossBase, deductionsBase: deductionsBase, deductionsTotal: deductionsTotal,
   baseId: baseId, idFor: idFor, amtFor: amtFor, normalizeLedger: normalizeLedger,
   commitScan: commitScan, buildAudit: buildAudit, mergeAudit: mergeAudit, auditWarnings: auditWarnings, auditCheck: auditCheck,
   assignDate: assignDate, addManual: addManual, removeManual: removeManual, repairLegacy: repairLegacy,
   findDuplicates: findDuplicates, looksGhost: looksGhost, setExcluded: setExcluded, ignoreDuplicate: ignoreDuplicate,
-  importCheckpoint: importCheckpoint, recordImport: recordImport, undoLastImport: undoLastImport
+  importCheckpoint: importCheckpoint, recordImport: recordImport, undoLastImport: undoLastImport,
+  LEGACY_FILE: LEGACY_FILE, rowsFromFile: rowsFromFile, removeFile: removeFile, removeMonth: removeMonth
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = engine;
 root.FinEngine = engine;
@@ -2766,7 +2832,7 @@ function showWelcome() {
   $('screen').innerHTML =
     '<div class="welcome">' +
     '<h1>Presupuesto</h1>' +
-    '<p class="lede">Ordená tus gastos con los estados de cuenta de tu banco y mirá en qué se te va la plata.</p>' +
+    '<p class="lede">Subís el estado de cuenta de tu banco, el sistema categoriza cada movimiento y te muestra un resumen mensual con gráficos, presupuesto y metas de ahorro.</p>' +
     (ST.hasFSA ? '' : '<div class="warn-box">Este navegador no guarda solo. Funciona igual, pero vas a tener que <b>descargar tu archivo</b> (botón Respaldo) para no perder cambios. Para que se guarde solo, usá <b>Chrome o Edge</b>.</div>') +
     '<div id="wMain"><ol class="w-steps">' +
     '<li><b>Creá tu archivo</b><span>Ahí se guarda todo, en tu computadora.</span></li>' +
@@ -2868,14 +2934,16 @@ function renderOnboarding() {
   var steps = [
     { title: '¿Cómo te llamás?',
       body: '<input id="obName" value="' + esc(p.name) + '" placeholder="Tu nombre">' +
-            '<label>¿En qué moneda pensás tu plata?</label>' +
+            '<label>Moneda principal</label>' +
+            '<p class="mut sm" style="margin:-2px 0 8px">En esta moneda vas a ver todos tus totales y gráficos. Los movimientos en otra moneda se convierten solos.</p>' +
             '<div class="seg" id="obCur">' + segBtn('CRC', 'Colones ₡', p.currency) + segBtn('USD', 'Dólares $', p.currency) + '</div>' },
-    { title: 'Tu ingreso mensual',
-      body: '<p class="mut sm">Aproximado. Sirve para decirte qué % de tu ingreso se va en cada cosa. Lo podés cambiar cuando querás.</p>' +
+    { title: 'Tu salario mensual',
+      body: '<p class="mut sm">El monto <b>bruto</b> (antes de deducciones), como aparece en tu colilla de pago. Lo podés cambiar cuando querás.</p>' +
             '<div class="frow" style="gap:8px"><input id="obInc" type="number" value="' + (p.income || '') + '" placeholder="Ej. 900000" style="flex:1">' +
             '<div class="seg" id="obIncCur" style="flex-shrink:0">' + segBtn('CRC', 'Colones ₡', p.incomeCurrency || p.currency) + segBtn('USD', 'Dólares $', p.incomeCurrency || p.currency) + '</div></div>' +
             '<p class="mut sm" id="obIncHint"></p>' +
             '<div id="obFxRow"' + (usd ? '' : ' hidden') + '><label>Tipo de cambio (colones por dólar)</label><input id="obFx" type="number" value="' + (p.fxRate || 502) + '"></div>' +
+            '<div id="obDedBox">' + dedEditorHTML('ob') + '</div>' +
             '<label class="chk"><input type="checkbox" id="obIncUnknown" ' + (p.incomeKnown ? '' : 'checked') + '> Prefiero no ponerlo ahora</label>' },
     { title: 'Ahorro y gastos compartidos',
       body: '<label>¿Qué % de tu ingreso querés ahorrar?</label><input id="obSav" type="number" value="' + (p.savingsValue == null ? 20 : p.savingsValue) + '" min="0" max="100">' +
@@ -2895,6 +2963,7 @@ function renderOnboarding() {
     '</div></div>';
   if ($('obName')) $('obName').focus();
   wireSeg('obCur'); wireSeg('obIncCur');
+  if ($('obDedBox')) wireDedEditor('ob');
   if ($('obShare')) $('obShare').onchange = function () { $('obShareRow').hidden = !this.checked; if (this.checked) $('obShareWith').focus(); };
   if ($('obIncCur') || $('obInc')) {
     var updIncHint = function () {
@@ -2903,6 +2972,7 @@ function renderOnboarding() {
       if ($('obFxRow')) $('obFxRow').hidden = !(base === 'USD' || ic === 'USD');
       // Si escribió un monto, damos por hecho que sí lo quiere registrar (destilda "prefiero no ponerlo").
       if (amt && $('obIncUnknown') && $('obIncUnknown').checked) $('obIncUnknown').checked = false;
+      if ($('obDedBox')) { DB.profile.income = amt || null; DB.profile.incomeKnown = !!amt; DB.profile.incomeCurrency = ic; paintNet('ob'); }
       if (!amt || ic === base) { el.textContent = ''; return; }
       var conv = E.toBase(DB, { currency: ic, amount: amt });
       el.textContent = '≈ ' + money(conv) + ' en ' + (base === 'USD' ? 'dólares' : 'colones') + ' (a ₡' + (DB.profile.fxRate || 502) + ' por $). Se recalcula solo si cambia el tipo de cambio.';
@@ -2915,7 +2985,61 @@ function renderOnboarding() {
   $('screen').querySelectorAll('.onb input').forEach(function (inp) { if (inp.type !== 'checkbox') inp.onkeydown = enter; });
   if ($('obBack')) $('obBack').onclick = function () { saveStep(); OB.step--; renderOnboarding(); };
   if ($('obNext')) $('obNext').onclick = function () { saveStep(); OB.step++; renderOnboarding(); };
-  if ($('obDone')) $('obDone').onclick = function () { saveStep(); DB.profile.onboarded = true; TAB = 'resumen'; persist(); renderDash(); };
+  if ($('obDone')) $('obDone').onclick = function () { saveStep(); tidyDeductions(); DB.profile.onboarded = true; TAB = 'resumen'; persist(); renderDash(); };
+}
+/* ------------------------------------------------- deducciones del salario --*/
+// Deducciones fijas (CCSS, impuesto de renta, asociación solidarista…): se escriben una
+// vez y se restan todos los meses. Se guardan en profile.deductions; los cálculos usan
+// el NETO (E.incomeBase). Mismo componente en el arranque ('ob') y en Ajustes ('st').
+var DED_PRESETS = ['CCSS', 'Impuesto de renta', 'Asociación solidarista', 'Otra'];
+function dedEditorHTML(px) {
+  var list = DB.profile.deductions || [];
+  return '<div class="ded"><div class="ded-head"><b>Deducciones fijas</b> <span class="mut sm">(opcional · como en tu colilla)</span></div>' +
+    list.map(function (d, i) {
+      return '<div class="ded-line"><input class="dedName" data-i="' + i + '" value="' + esc(d.name) + '" placeholder="Nombre">' +
+        '<input class="dedAmt" data-i="' + i + '" type="number" min="0" step="any" value="' + (d.amount || '') + '" placeholder="Monto mensual">' +
+        '<button class="btn sm" data-dedrm="' + i + '" title="Quitar">×</button></div>';
+    }).join('') +
+    '<div class="ded-add">' + DED_PRESETS.filter(function (n) { return n === 'Otra' || !list.some(function (d) { return d.name === n; }); })
+      .map(function (n) { return '<button class="btn sm" data-dedadd="' + esc(n) + '">+ ' + esc(n) + '</button>'; }).join('') + '</div>' +
+    '<p class="ded-net" id="' + px + 'Net"></p></div>';
+}
+function wireDedEditor(px) {
+  var box = $(px + 'DedBox'); if (!box) return;
+  var redraw = function () { box.innerHTML = dedEditorHTML(px); wireDedEditor(px); };
+  box.querySelectorAll('[data-dedadd]').forEach(function (b) { b.onclick = function () {
+    var n = b.getAttribute('data-dedadd');
+    (DB.profile.deductions = DB.profile.deductions || []).push({ id: 'd' + Date.now().toString(36), name: n === 'Otra' ? '' : n, amount: null });
+    redraw(); var ins = box.querySelectorAll(n === 'Otra' ? '.dedName' : '.dedAmt'); if (ins.length) ins[ins.length - 1].focus();
+  }; });
+  box.querySelectorAll('[data-dedrm]').forEach(function (b) { b.onclick = function () { DB.profile.deductions.splice(+b.getAttribute('data-dedrm'), 1); redraw(); if (px === 'st') persist(); }; });
+  box.querySelectorAll('.dedName').forEach(function (inp) { inp.oninput = function () { DB.profile.deductions[+inp.getAttribute('data-i')].name = inp.value; }; inp.onchange = function () { if (px === 'st') persist(); }; });
+  box.querySelectorAll('.dedAmt').forEach(function (inp) { inp.oninput = function () { DB.profile.deductions[+inp.getAttribute('data-i')].amount = num(inp.value, null); paintNet(px); }; inp.onchange = function () { if (px === 'st') persist(); }; });
+  paintNet(px);
+}
+// "Neto: ₡X" en vivo. Usa el salario que está escrito en pantalla en ese momento.
+function paintNet(px) {
+  var el = $(px + 'Net'); if (!el) return;
+  var p = DB.profile, inc = px === 'ob' ? num(($('obInc') || {}).value, 0) : num(($('stInc') || {}).value, 0);
+  var cur = (px === 'ob' ? segVal('obIncCur') : segVal('stIncCur')) || p.incomeCurrency || p.currency;
+  var ded = E.deductionsTotal(DB);
+  if (!inc) { el.textContent = ded ? 'Escribí tu salario bruto para calcular el neto.' : ''; return; }
+  var sy = cur === 'USD' ? '$' : '₡', f = function (n) { return sy + Math.round(n).toLocaleString('es-CR'); };
+  el.innerHTML = ded ? 'Neto mensual: <b>' + f(inc - ded) + '</b> (' + f(inc) + ' − ' + f(ded) + ' de deducciones). Los porcentajes y la meta de ahorro se calculan sobre el neto.' :
+    'Sin deducciones: se usa ' + f(inc) + ' como neto.';
+}
+// Asegura la categoría propia "Deducciones de salario" (informativa: no se usa para
+// movimientos del banco, porque las deducciones nunca pasan por tu cuenta).
+function ensureDedCategory() {
+  var has = (DB.profile.deductions || []).some(function (d) { return +d.amount > 0; });
+  var exists = DB.categories.some(function (c) { return c.id === 'deducciones'; });
+  if (has && !exists) DB.categories.push({ id: 'deducciones', name: 'Deducciones de salario', kind: 'deduccion', need: 'necesidad', budget: null });
+}
+// Limpia deducciones vacías (sin monto) al guardar.
+function tidyDeductions() {
+  DB.profile.deductions = (DB.profile.deductions || []).filter(function (d) { return +d.amount > 0; })
+    .map(function (d) { return { id: d.id, name: String(d.name || '').trim() || 'Deducción', amount: Math.abs(+d.amount) }; });
+  ensureDedCategory();
 }
 function segBtn(val, label, cur) { return '<button data-v="' + val + '" class="' + (cur === val ? 'on' : '') + '">' + label + '</button>'; }
 function wireSeg(id) { var w = $(id); if (!w) return; w.querySelectorAll('button').forEach(function (b) { b.onclick = function () { w.querySelectorAll('button').forEach(function (x) { x.classList.remove('on'); }); b.classList.add('on'); }; }); }
@@ -2945,7 +3069,7 @@ function renderDash() {
     '<div class="brand">Presupuesto · <span class="mut">' + esc(DB.profile.name || 'Mi dinero') + '</span></div>' +
     '<div class="top-actions">' +
     '<label class="btn sm">Subir estado de cuenta<input type="file" id="inFiles" accept=".pdf,.csv,.txt,.xls,.xlsx,.html" multiple hidden></label>' +
-    (canUndo() ? '<button class="btn sm" id="btnUndo" title="Quita lo que entró en la última importación">Deshacer importación</button>' : '') +
+    (canUndo() ? '<button class="btn sm" id="btnUndo" title="' + (DB.lastImport.kind === 'remove' ? 'Repone lo que quitaste' : 'Quita lo que entró en la última importación') + '">' + (DB.lastImport.kind === 'remove' ? 'Deshacer quitar' : 'Deshacer importación') + '</button>' : '') +
     '<button class="btn sm" id="btnBackup">Respaldo</button>' +
     '<button class="btn sm" id="btnPrint">PDF</button>' +
     '<span class="save-state" id="saveState"></span>' +
@@ -3001,6 +3125,7 @@ function renderResumen(b) {
   if (nodate) notes.push('<a href="#" data-goto="nodate">' + nodate + ' sin fecha</a> (no cuentan en ningún mes todavía)');
   b.innerHTML =
     (notes.length ? '<div class="notice">' + notes.join(' · ') + '</div>' : '') +
+    salaryBox() +
     '<section class="cards">' +
     card('Ingresos', money(s.income), 'in') + card('Gastos', money(s.expense), 'out') +
     card('Ahorro', money(s.saving), 'save') + card('Neto', (s.net < 0 ? '−' : '') + money(s.net), s.net < 0 ? 'out' : 'in') +
@@ -3025,6 +3150,15 @@ function renderResumen(b) {
       TAB = g === 'dups' ? 'cuadre' : 'movs'; renderDash();
     };
   });
+}
+// Salario del perfil: bruto − cada deducción = neto (base de los cálculos).
+function salaryBox() {
+  var ded = DB.profile.deductions || [], g = E.incomeGrossBase(DB);
+  if (!g || !ded.length) return '';
+  var dB = E.deductionsBase(DB), conv = function (a) { return E.toBase(DB, { currency: DB.profile.incomeCurrency || DB.profile.currency, amount: a }); };
+  return '<div class="salary-box"><div><span class="mut sm">Salario bruto</span><b>' + money(g) + '</b></div>' +
+    ded.map(function (d) { return '<div><span class="mut sm">' + esc(d.name) + '</span><b class="out">−' + money(conv(d.amount)) + '</b></div>'; }).join('') +
+    '<div class="net"><span class="mut sm">Neto (base de los cálculos)</span><b class="in">' + money(g - dB) + '</b></div></div>';
 }
 function card(label, val, kind) { return '<div class="kpi ' + kind + '"><div class="kpi-l">' + label + '</div><div class="kpi-v">' + val + '</div></div>'; }
 function panel(title, inner) { return '<div class="panel"><h4>' + esc(title) + '</h4>' + inner + '</div>'; }
@@ -3320,21 +3454,59 @@ function wireDups(b) {
 function renderCuadre(b) {
   var audits = DB.audit || [];
   var dupHTML = dupSection(E.findDuplicates(DB));
-  if (!audits.length) { b.innerHTML = dupHTML + '<div class="empty"><p class="mut">Acá aparece la prueba de exactitud de cada archivo que importás: cuántas filas leí y si cuadran con el total impreso del banco.</p></div>'; wireDups(b); return; }
+  if (!audits.length) { b.innerHTML = dupHTML + '<div class="empty"><p class="mut">Acá aparece la prueba de exactitud de cada archivo que importás: cuántas filas leí y si cuadran con el total impreso del banco.</p></div>' + removeSection(); wireDups(b); wireRemove(b); return; }
   var warns = E.auditWarnings(audits, function (n) { return money(n); });
   var nodate = S.undated(DB).length;
   b.innerHTML = dupHTML + (warns.length ? '<div class="warn-box">' + warns.map(esc).join('<br>') + '</div>' : '<div class="ok-box">✓ Ningún archivo tiene diferencias contra lo impreso por el banco ni filas omitidas.</div>') +
     (nodate ? '<div class="warn-box">' + nodate + ' movimiento(s) llegaron sin fecha y no cuentan en ningún mes. Asignales fecha en <b>Movimientos</b>.</div>' : '') +
-    '<table class="tx"><thead><tr><th>Archivo</th><th>Banco</th><th class="r">Leídas</th><th class="r">Importadas</th><th>Se comparó</th><th class="r">Calculado</th><th class="r">Impreso banco</th><th>Cuadra</th></tr></thead><tbody>' +
+    '<div class="tx-wrap"><table class="tx"><thead><tr><th>Archivo</th><th>Banco</th><th class="r">Leídas</th><th class="r">Importadas</th><th>Se comparó</th><th class="r">Calculado</th><th class="r">Impreso banco</th><th>Cuadra</th></tr></thead><tbody>' +
     audits.map(function (a) {
       var chk = E.auditCheck(a);
       // Sin total impreso (ej. cuenta BCR): la prueba es que TODAS las filas se leyeron.
       var cuadra = chk ? (chk.ok ? '<span class="in">✓</span>' : '<span class="out">✗</span>') :
         (a.skipped ? '<span class="out">✗ filas</span>' : '<span class="in" title="El banco no imprime un total en este archivo; se verificó que todas las filas se leyeron">✓ filas</span>');
-      return '<tr><td>' + esc(a.name) + '</td><td>' + esc(a.bank || '—') + '</td><td class="r">' + (a.read || a.parsed) + '</td><td class="r">' + a.parsed + (a.skipped ? ' <span class="out">(' + a.skipped + ' omit.)</span>' : '') + '</td>' +
+      return '<tr><td>' + esc(a.name) + '<br><button class="btn sm rm-btn" data-rmfile="' + esc(a.name) + '" title="Quita los movimientos que vinieron de este archivo">Quitar</button></td><td>' + esc(a.bank || '—') + '</td><td class="r">' + (a.read || a.parsed) + '</td><td class="r">' + a.parsed + (a.skipped ? ' <span class="out">(' + a.skipped + ' omit.)</span>' : '') + '</td>' +
         '<td class="mut">' + (chk ? chk.label : 'Conteo de filas') + '</td><td class="r">' + (chk ? moneyS(chk.calc) : '—') + '</td><td class="r">' + (chk ? moneyS(chk.printed) : '—') + '</td><td>' + cuadra + '</td></tr>';
-    }).join('') + '</tbody></table>';
-  wireDups(b);
+    }).join('') + '</tbody></table></div>' + removeSection();
+  wireDups(b); wireRemove(b);
+}
+// Quitar lo importado: por archivo (botón en cada fila de la tabla) o un mes entero.
+function removeSection() {
+  var ms = S.months(DB); if (!ms.length) return '';
+  return '<section class="panel rm-panel"><h4>Quitar un mes</h4>' +
+    '<p class="mut sm">Para borrar meses que subiste de prueba. Para quitar un solo archivo usá el botón <b>Quitar</b> de su fila arriba. Las dos cosas se pueden deshacer con "Deshacer" (arriba).</p>' +
+    '<div class="btn-row" style="align-items:center"><select id="rmMonth" style="width:auto">' + ms.slice().reverse().map(function (m) {
+      return '<option value="' + m + '">' + S.monthLabel(m) + ' (' + DB.ledger.filter(function (t) { return S.monthKey(t.fecha) === m; }).length + ')</option>';
+    }).join('') + '</select>' +
+    '<label class="chk" style="margin:0"><input type="checkbox" id="rmManual"> incluir lo que agregaste a mano</label>' +
+    '<button class="btn sm" id="rmGo">Quitar mes</button></div></section>';
+}
+function wireRemove(b) {
+  b.querySelectorAll('[data-rmfile]').forEach(function (x) {
+    x.onclick = function () {
+      var name = x.getAttribute('data-rmfile'), n = E.rowsFromFile(DB, name);
+      var only = n.filter(function (t) { return t.files.length === 1; }).length;
+      if (!n.length) {
+        if (!confirm('No tengo anotado qué movimientos vinieron de "' + name + '" (se importó antes de que existiera esta opción). Puedo quitar sólo su línea de Cuadre; para borrar sus movimientos usá "Quitar un mes". ¿Quitar la línea?')) return;
+      } else if (!confirm('Quitar "' + name + '":\n• se borran ' + only + ' movimiento(s) que vinieron de este archivo' +
+        (n.length > only ? '\n• ' + (n.length - only) + ' que también están en otro archivo se quedan' : '') +
+        '\n\nLas categorías que les pusiste a esos movimientos también se borran. Se puede deshacer. ¿Seguimos?')) return;
+      var cp = E.importCheckpoint(DB), r = E.removeFile(DB, name);
+      E.recordImport(DB, cp, [name], 'remove');
+      persist(); toast('Quitado: ' + r.removed + ' movimiento(s)' + (r.kept ? ' · ' + r.kept + ' se quedan (vienen de otro archivo)' : ''), 'ok');
+      MK = S.latestMonth(DB); renderDash();
+    };
+  });
+  if ($('rmGo')) $('rmGo').onclick = function () {
+    var mk = $('rmMonth').value, inc = $('rmManual').checked;
+    var n = DB.ledger.filter(function (t) { return S.monthKey(t.fecha) === mk && (inc || !t.userEntry); }).length;
+    if (!n) { toast('No hay movimientos para quitar en ' + S.monthLabel(mk) + (inc ? '' : ' (salvo los que agregaste a mano)'), 'warn'); return; }
+    if (!confirm('Quitar los ' + n + ' movimiento(s) de ' + S.monthLabel(mk) + (inc ? ' (incluye los que agregaste a mano)' : '') + '? Se puede deshacer.')) return;
+    var cp = E.importCheckpoint(DB), r = E.removeMonth(DB, mk, inc);
+    E.recordImport(DB, cp, [S.monthLabel(mk)], 'remove');
+    persist(); toast('Quitado ' + S.monthLabel(mk) + ': ' + r.removed + ' movimiento(s)', 'ok');
+    MK = S.latestMonth(DB); renderDash();
+  };
 }
 
 /* ----------------------------------------------------------- recurrentes ---*/
@@ -3446,6 +3618,10 @@ var UNDO_DAYS = 14;   // después de 2 semanas ya no se ofrece (se habrán hecho
 function canUndo() { return !!(DB.lastImport && Date.now() - DB.lastImport.at < UNDO_DAYS * 864e5); }
 function undoImport() {
   var li = DB.lastImport; if (!li) return;
+  if (li.kind === 'remove') {
+    if (!confirm('Volver a poner los ' + (li.removed || []).length + ' movimiento(s) que quitaste (' + li.names.join(', ') + ')?')) return;
+    var rr = E.undoLastImport(DB); persist(); toast('Listo: volvieron ' + rr.restored + ' movimiento(s)', 'ok'); MK = S.latestMonth(DB); renderDash(); return;
+  }
   var msg = 'Deshacer la importación del ' + new Date(li.at).toLocaleString('es-CR') + (li.names.length ? ' (' + li.names.join(', ') + ')' : '') + ':\n' +
     '• quita ' + li.added.length + ' movimiento(s) que entraron\n• revierte ' + li.changed.length + ' que se corrigieron\n\n' +
     'Lo que hayas cambiado en esos movimientos después de importar también se pierde. ¿Seguimos?';
@@ -3476,8 +3652,9 @@ function renderAjustes(b) {
   b.innerHTML = '<div class="settings">' +
     '<section><h3>Perfil</h3>' +
     row('Nombre', '<input id="stName" value="' + esc(p.name) + '">') +
-    row('Moneda base', '<div class="seg" id="stCur">' + segBtn('CRC', '₡ Colones', p.currency) + segBtn('USD', '$ Dólares', p.currency) + '</div>') +
-    row('Ingreso mensual', '<input id="stInc" type="number" value="' + (p.income || '') + '">') +
+    row('Moneda principal', '<div class="seg" id="stCur">' + segBtn('CRC', '₡ Colones', p.currency) + segBtn('USD', '$ Dólares', p.currency) + '</div>') +
+    row('Salario bruto mensual', '<input id="stInc" type="number" value="' + (p.income || '') + '">') +
+    '<div id="stDedBox">' + dedEditorHTML('st') + '</div>' +
     row('Moneda del ingreso', '<div class="seg" id="stIncCur">' + segBtn('CRC', '₡ Colones', p.incomeCurrency || p.currency) + segBtn('USD', '$ Dólares', p.incomeCurrency || p.currency) + '</div>') +
     row('% de ahorro objetivo', '<input id="stSav" type="number" min="0" max="100" value="' + (p.savingsValue == null ? 20 : p.savingsValue) + '">') +
     row('Tipo de cambio', '<input id="stFx" type="number" value="' + (p.fxRate || 502) + '">') +
@@ -3495,13 +3672,16 @@ function renderAjustes(b) {
     '<p class="conf-box">🔒 Todo vive en tu archivo local. ' + (ST.hasHandle() ? 'Se guarda solo automáticamente.' : 'Descargá un respaldo seguido.') + ' ' + esc(DISCLAIMER) + '</p>' +
     '<div class="btn-row"><button class="btn sm" id="stBackup">Descargar respaldo</button><button class="btn sm" id="stPrint">Exportar PDF</button></div>' +
     '</section></div>';
-  wireSeg('stCur'); wireSeg('stIncCur');
+  wireSeg('stCur'); wireSeg('stIncCur'); wireDedEditor('st');
+  $('stInc').oninput = function () { paintNet('st'); };
+  $('stIncCur').querySelectorAll('button').forEach(function (b) { var prev = b.onclick; b.onclick = function () { prev.call(b); paintNet('st'); }; });
   $('stSave').onclick = function () {
     p.name = $('stName').value.trim(); p.currency = segVal('stCur') || p.currency;
     p.income = +$('stInc').value || null; p.incomeKnown = !!p.income;
     p.incomeCurrency = segVal('stIncCur') || p.incomeCurrency || p.currency;
     p.savingsValue = Math.min(100, Math.max(0, num($('stSav').value, 20))); p.fxRate = num($('stFx').value, 0) > 0 ? num($('stFx').value, 502) : 502;
     p.shareExpenses = $('stShare').checked; p.shareWith = $('stShareWith').value.trim(); p.sharePct = Math.min(100, Math.max(0, num($('stSharePct').value, 50)));
+    tidyDeductions();
     persist(); toast('Cambios guardados'); renderDash();
   };
   wireHistInputs();
